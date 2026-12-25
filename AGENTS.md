@@ -65,6 +65,10 @@
 
 - 涉及前端架构设计、组件开发、接口调用与代码修改时，必须先读取并遵守 [frontend-spec.md](frontend-spec.md)。
 
+## 数据库代码规范
+
+- 涉及 PostgreSQL 表结构设计、索引规划、SQL 迁移脚本与数据库读写开发时，必须先读取并遵守 [postgres-spec.md](postgres-spec.md)。
+
 
 # 文件系统边界（强制）
 

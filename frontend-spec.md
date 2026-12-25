@@ -56,8 +56,9 @@ web/
 - 接口仅使用 `GET`（查询）与 `POST`（新增、修改、删除及动作触发）。
 - API 路径统一为 `/api/v1/<模块>/<动作>` 静态路径，不在 API URL 中拼接 `:id` 路径参数；前端页面路由可使用路径参数，请求时映射为 Query 或 Body 字段。
 - 接口出入参类型统一以 `Input` 和 `Output` 结尾，不混用 `Req`、`Request`、`Resp`、`Params`、`Dto`。
-- DTO 属性名保持与后端 JSON 一致的 `snake_case`，不在网络层配置深层自动转驼峰拦截器；其余前端标识符遵循 `AGENTS.md` 的驼峰与缩写规范（如 `orderNo`、`ApiError`）。
-- 整数字段按业务取值范围固定类型：取值处于 `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`（$[-(2^{53}-1), 2^{53}-1]$）内的字段（含本项目单表步长为 1 的自增 ID）使用 `number`，可能超出该区间的 64 位整数前后端统一使用 `string`；不对任何 ID 执行按位运算。
+- DTO 属性名保持与后端 JSON 一致的 `snake_case`，不在网络层配置深层自动转驼峰拦截器；其余前端标识符遵循 `AGENTS.md` 的驼峰与缩写规范（如 `orderId`、`ApiError`）。
+- 业务实体标识与后端契约对齐，统一使用业务唯一标识 `xxx_id`（如 `user_id`、`order_id`、`session_id`），不依赖或传输数据库单表自增主键 `id`。
+- 整数字段按业务取值范围固定类型：取值处于 `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`（$[-(2^{53}-1), 2^{53}-1]$）内的数值（如数量、分页、以分为单位的金额等）使用 `number`，可能超出该区间的 64 位整数（如雪花 ID）前后端统一使用 `string`；不对任何 ID 执行按位运算。
 
 ### 2. 统一响应解包与类型边界
 
@@ -109,10 +110,12 @@ export declare function httpPost<TOutput>(
 
 ```ts
 // src/features/order/api/order-keys.ts
+import type { ListOrderInput } from '@/features/order/api/list-order';
+
 export const orderKeys = {
   all: ['order'] as const,
   lists: () => [...orderKeys.all, 'list'] as const,
-  list: (page: number) => [...orderKeys.lists(), { page }] as const,
+  list: (input: ListOrderInput) => [...orderKeys.lists(), input] as const,
 };
 
 // src/features/order/api/list-order.ts
@@ -121,25 +124,25 @@ export interface ListOrderInput {
 }
 
 export interface ListOrderOutput {
-  items: { order_no: string; product_id: number; quantity: number }[];
+  items: { order_id: string; amount_cent: number; status: string }[];
 }
 
-export function useOrderList(page: number) {
+export function useOrderList(input: ListOrderInput) {
   function fetchOrderList({ signal }: { signal: AbortSignal }) {
-    return httpGet<ListOrderOutput>('/api/v1/order/list', { page }, signal);
+    return httpGet<ListOrderOutput>('/api/v1/order/list', { page: input.page }, signal);
   }
 
-  return useQuery({ queryKey: orderKeys.list(page), queryFn: fetchOrderList });
+  return useQuery({ queryKey: orderKeys.list(input), queryFn: fetchOrderList });
 }
 
 // src/features/order/api/place-order.ts
 export interface PlaceOrderInput {
-  product_id: number;
-  quantity: number;
+  amount_cent: number;
+  remark?: string;
 }
 
 export interface PlaceOrderOutput {
-  order_no: string;
+  order_id: string;
 }
 
 function postPlaceOrder(input: PlaceOrderInput) {
@@ -161,7 +164,8 @@ export function usePlaceOrder() {
 
 - **增量视图与终态刷新**：流式通道仅用于展示实时增量进度，事件处理保持幂等；收到终态事件或断线恢复后，使对应服务端查询缓存失效并重新拉取持久化数据作为最终结果。
 - **传输方式选择**：需要解析建流前 HTTP `200` + JSON 业务错误、携带自定义请求头或发送 `POST` 请求体时，统一在 `src/lib/` 中基于 `fetch` 流封装；原生 `EventSource` 无法读取 JSON 错误响应体，仅用于同源、无自定义请求头且无需解析建流前 JSON 错误详情的简单 `GET` 流。
-- **错误分阶段处理**：基于 `fetch` 流封装的请求在建流前收到 `application/json` 响应时，按统一响应结构解析并抛出 `ApiError`；建流成功后（含 `EventSource`），运行期异常统一按流内错误事件处理。
+- **建流前错误解析**：基于 `fetch` 流封装的请求在建流前收到 `application/json` 响应时，按统一响应结构解析并抛出 `ApiError`。
+- **建流后异常分类**：流内错误事件按业务执行失败处理；连接意外中断时触发重连或失效查询缓存回源同步状态；客户端主动取消订阅时静默释放资源。
 - **生命周期绑定**：流式订阅必须与当前上下文及组件生命周期绑定，在业务上下文切换或组件卸载时立即主动关闭连接，避免旧连接的事件写入当前视图。
 
 ---
