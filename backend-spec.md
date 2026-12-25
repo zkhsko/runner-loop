@@ -6,53 +6,46 @@
 
 ### 1. 核心架构原则
 
-- **技术栈**：基于 **CloudWeGo Hertz** 构建 HTTP 服务，GORM 访问数据库，纯手写代码组织。
-- **单向分层依赖**：严格执行 `main -> biz/router & middleware -> biz/handler -> biz/service -> biz/model & biz/dal & infra -> conf` 单向调用，下层严禁反向引用上层；`biz/errno` 与 `biz/utils` 不依赖 `handler`、`service`、`model`。
-- **协议与业务解耦**：一接口一 Service（构造函数只接收标准 `context.Context`），不感知 HTTP `*app.RequestContext`。
-- **启动期 Fast-Fail**：配置、数据库连接池、外部客户端均在服务启动阶段同步完成初始化并探活，失败直接终止启动，禁止运行期懒加载。
+- **技术栈**：使用 CloudWeGo Hertz 构建 HTTP 服务，GORM 访问数据库，采用纯手写代码组织。
+- **单向分层依赖**：请求链路按 `biz/router -> biz/handler -> biz/service -> biz/model` 单向调用，下层不反向依赖上层。
+- **包依赖隔离**：`middleware` 不依赖 `biz/handler`；`biz/service` 不依赖 `middleware`；`biz/errno` 与 `biz/resp` 不依赖 `handler`、`service`、`model`。
+- **显式依赖注入**：`main.go` 在启动期统一初始化 `conf`、`biz/dal`、`infra` 并通过构造函数注入 `Service` 与 `Handler`，不使用包级可变全局变量保存依赖。
+- **外部依赖倒置**：`biz/service` 通过自身定义的接口抽象外部依赖，不直接导入 `infra` 或 `biz/dal`。
+- **启动期快速失败**：配置校验、数据库连接池初始化及 `Ping()` 探活均在启动阶段同步完成，失败直接终止启动，不做运行期懒加载。
 
 ### 2. 标准目录结构
 
 ```text
-├── main.go                         # 启动入口：初始化基建、校验器与全局中间件，注册路由，调用 h.Spin()
-├── build.sh                        # 标准构建脚本：打包二进制、conf 与 bootstrap.sh 至 output/
-├── script/bootstrap.sh             # 标准启动脚本（sh output/bootstrap.sh）
-├── conf/                           # 配置层：按 GO_ENV（dev/test/online）加载 conf/<env>/conf.yaml
-│   ├── conf.go                     # 加载校验配置并暴露 conf.GetConf()
-│   └── dev/conf.yaml
-├── middleware/                     # 全局及跨模块复用的 HTTP 中间件（鉴权、身份注入 ctx）
-│   └── auth.go
-├── infra/                          # 外部基础设施客户端（下游服务 / 三方 HTTP / MQ，按需引入）
-│   └── rpc/client.go               # 包级变量声明为 interface 类型支持单测替换
+├── main.go                         # 启动入口：加载配置、组装依赖、注册路由并调用 h.Spin()
+├── build.sh                        # 构建脚本：打包二进制、conf 与 bootstrap.sh 至 output/
+├── script/bootstrap.sh             # 启动脚本（sh output/bootstrap.sh）
+├── conf/                           # 配置加载与校验（按 GO_ENV 加载 conf/<env>/conf.yaml）
+├── middleware/                     # HTTP 中间件（凭证校验、向 context.Context 注入与读取身份）
+├── infra/                          # 外部基础设施实现（下游 HTTP/RPC 客户端、子进程封装，按需创建）
 └── biz/
-    ├── dal/                        # 数据连接层（仅管连接池初始化与 Ping 探活）
-    │   ├── init.go
-    │   ├── postgres/init.go        # 暴露 postgres.DB（MySQL 项目对应为 mysql/）
-    │   └── redis/init.go           # 按需引入，暴露 redis.RedisClient
-    ├── model/                      # 表实体与纯数据读写函数（首参固定 *gorm.DB，不含业务逻辑）
+    ├── dal/                        # 数据库连接池初始化与探活
+    ├── model/                      # 表实体与纯数据读写函数
     │   ├── base.go                 # 公共主键与时间字段 Base（id, create_at, update_at）
     │   └── order.go
-    ├── router/                     # 路由注册层（三级位置隔离）
-    │   ├── register.go             # 汇总注册探活路由并分发各模块 Register(h)
-    │   └── order/
-    │       ├── order_router.go     # 模块路由分组与 Handler 绑定
-    │       └── middleware.go       # 模块及接口级中间件组装
-    ├── handler/                    # HTTP 入口层（参数绑定校验、调同模块 Service、统一响应）
+    ├── router/                     # 路由注册与中间件挂载
+    │   ├── register.go
+    │   └── order/order_router.go
+    ├── handler/                    # HTTP 协议入口层
     │   └── order/order_handler.go
-    ├── service/                    # 业务逻辑层（一接口一文件、一接口一 Service Struct）
-    │   └── order/
-    │       ├── place_order.go      # PlaceOrderInput / PlaceOrderOutput / PlaceOrderService.Run
-    │       └── types.go            # 按需存放同模块多接口共用的子结构体
-    ├── errno/errno.go              # 统一业务错误码 ErrNo
-    └── utils/resp.go               # SendErrResponse / SendSuccessResponse
+    ├── service/                    # 业务逻辑与事务编排层
+    │   └── order/place_order.go
+    ├── errno/errno.go              # 统一业务错误码类型 ErrNo
+    └── resp/resp.go                # 统一 JSON 响应输出函数 SendSuccess / SendErr
 ```
 
-### 3. 模块调用边界
+### 3. 包命名与模块边界
 
-- `biz/router/<模块>` 只绑定同模块的 Handler；`biz/handler/<模块>` 只调用同模块的 Service，严禁直接访问 `biz/model`、`biz/dal`、`infra`。
-- **跨模块复用仅允许在 `biz/service` 层进行**：
-  - 只需读写其他模块表数据时，直接调用共享的 `biz/model` 函数（支持在同一 `tx` 事务内原子执行）。
-  - 需复用其他模块完整业务规则时，单向调用目标模块的 Service（跨 Service 调用不共享调用方本地事务；严禁模块间 Service 循环依赖，出现双向依赖时将共用逻辑归并至单一模块）。
+- 包名简短且使用单数，优先使用单个单词或公认缩写（如 `auth`、`conf`、`resp`），避免多单词全小写硬拼（如 `userauthentication`）。
+- 同名包冲突时，优先将不同领域的逻辑拆分到同包的不同 `.go` 文件；确需在同一文件导入同名包时，统一使用小驼峰别名（如 `import orderSvc ".../biz/service/order"`）。
+- 禁止局部变量与包名同名而遮蔽包名；包名为 `user`、`order` 时，局部变量使用 `u`、`ord`、`currUser` 等名称。
+- `biz/router/<模块>` 只绑定同模块 Handler；`biz/handler/<模块>` 只调用同模块 Service，不直接访问 `biz/model`、`biz/dal` 或 `infra`。
+- 跨模块数据读写与业务复用统一在 `biz/service` 层进行，模块间 Service 不得形成循环依赖。
+- 跨 Service 调用不共享本地数据库事务；需在同一事务内原子完成的跨表读写，应在当前 Service 的事务内直接组合调用 `biz/model` 函数。
 
 ---
 
@@ -60,123 +53,86 @@
 
 ### 1. 路由与出入参契约
 
-- **HTTP 方法与路径**：仅使用 `GET`（查询）与 `POST`（新增、修改、删除及动作触发）；URL 统一为 `/api/v1/<模块>/<动作>` 纯静态路径（如 `/api/v1/order/list`、`/api/v1/order/place`），**严禁使用 `:id` 路径参数**，目标 `id` 统一放在 Query 或 JSON Body 中传递。
-- **结构体命名与标签**：出入参结构体固定以 `Input` 和 `Output` 结尾（禁止混用 `Req`、`Request`、`Resp`、`Param`、`Result` 等后缀）；`GET` 字段声明 `query:"..."`，`POST` 字段声明 `json:"..."`，参数名统一用 `snake_case`，入参校验统一通过 `validate:"..."` 标签声明。
-- **响应序列化约束**：常规响应字段不加 `omitempty`（防止 `0`、`false`、`""` 等有效业务零值被静默丢弃，仅明确为空可省略的可选字段例外）；空列表字段必须初始化为非 `nil` 空切片，确保序列化为 `[]` 而非 `null`。
+- HTTP 接口仅使用 `GET`（查询）和 `POST`（新增、修改、删除及动作触发），不使用 `PUT`、`PATCH`、`DELETE` 等方法。
+- URL 统一为 `/api/v1/<模块>/<动作>` 静态路径（如 `/api/v1/order/list`、`/api/v1/order/place`），不使用 `:id` 路径参数，目标标识通过 Query 或 JSON Body 传递。
+- 出入参结构体统一以 `Input` 和 `Output` 结尾，不混用 `Req`、`Request`、`Resp`、`Param`、`Result`。
+- `GET` 参数声明 `query:"..."`，`POST` 参数声明 `json:"..."`，字段名统一使用 `snake_case`，校验规则通过 `validate:"..."` 声明。
+- 整数字段按业务取值范围固定传输类型：取值处于 IEEE 754 安全整数区间 $[-(2^{53}-1), 2^{53}-1]$ 内的字段（本项目单表步长为 1 的自增 ID 均属此类）按 JSON 数值传输；雪花 ID 等可能超出该区间的 64 位整数统一序列化为 JSON 字符串（`json:",string"` 或 `string` 类型）。
+- 常规响应字段不加 `omitempty`，防止 `0`、`false`、`""` 等有效零值被省略（仅明确可省略的可选字段例外）；空列表初始化为非 `nil` 空切片，确保序列化为 `[]`。
 
-### 2. 业务错误码与统一响应
+### 2. 业务错误码与响应边界
 
-`biz/errno` 定义实现 `error` 接口的统一业务错误类型 `ErrNo`。所有 Handler 必须通过 `biz/utils/resp.go` 输出 `{code, message, data}`，禁止手写响应结构；未知底层错误在 `SendErrResponse` 内统一记录日志并脱敏为 `errno.InternalErr`：
-
-```go
-// biz/utils/resp.go
-package utils
-
-type Response struct {
-	Code    int32  `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-func SendErrResponse(ctx context.Context, c *app.RequestContext, httpStatus int, err error) {
-	var bizErr errno.ErrNo
-	if !errors.As(err, &bizErr) {
-		hlog.CtxErrorf(ctx, "unhandled internal error: %v", err)
-		bizErr = errno.InternalErr
-	}
-	c.JSON(httpStatus, Response{Code: bizErr.ErrCode, Message: bizErr.ErrMsg})
-}
-
-func SendSuccessResponse(ctx context.Context, c *app.RequestContext, httpStatus int, data any) {
-	c.JSON(httpStatus, Response{Code: 0, Message: "ok", Data: data})
-}
-```
+- **常规 JSON 接口**：进入 Handler 的请求（含业务成功与业务错误）统一通过 `biz/resp` 返回 HTTP `200` + `{ "code": 0, "message": "ok", "data": ... }`（`code == 0` 为成功，`code != 0` 为 `biz/errno` 错误码）。
+- **`data` 字段契约**：`code == 0` 时 `data` 必须为非 `nil` 值（无返回字段的接口返回空结构体 `{}`，不传 `nil`）；`code != 0` 时不返回业务 `data`。
+- **网关与路由层状态码**：路由不存在、网关拒绝等未进入 Handler 的请求，保留对应的非 `200` HTTP 状态码。
+- **流式接口（如 SSE）**：建流前校验失败仍通过 `biz/resp` 返回 HTTP `200` + JSON 错误；写入流式响应头后由 Handler 按流事件写出（Service 仅产出协议无关事件），中途异常通过流内错误事件下发。
+- **错误脱敏**：`resp.SendErr` 遇到非 `errno.ErrNo` 的未知底层错误时，统一记录错误日志并返回脱敏后的内部错误码。
 
 ---
 
-## 三、请求链路各层规范
+## 三、分层职责与标准写法
 
 ### 1. 启动与路由层（`main.go` & `biz/router/`）
 
-路由注册严格执行**三级位置隔离**：
-1. **`main.go`**：按序初始化基建、注入参数校验器、挂载全局中间件、调用 `router.Register(h)` 并通过 **`h.Spin()`** 启动服务与优雅退出监听；严禁在 `main.go` 中绑定业务路由。
-2. **`biz/router/register.go`**：仅注册框架级探活接口（如 `/ping`）并将根引擎分发给各子模块 `Register(h)`，不建业务 `Group`。
-3. **`biz/router/<模块>/`**：唯一允许创建业务 `Group`（`order_router.go`）、组装模块/接口级中间件（`middleware.go`）及绑定 Handler 的位置。
+- `main.go` 完成依赖组装、参数校验器与全局中间件注册后，调用 `router.Register` 并通过 `h.Spin()` 启动服务，不直接编写业务路由。
+- `biz/router/register.go` 注册探活接口（如 `/ping`）并分发各模块路由；`biz/router/<模块>/` 创建模块路由分组、挂载模块或接口级中间件并绑定 Handler。
 
-```go
-// main.go
-package main
+### 2. 中间件与 Handler 层（`middleware/` & `biz/handler/`）
 
-func main() {
-	cfg := conf.GetConf()
-	hlog.SetLevel(conf.LogLevel())
-	dal.Init()
-	rpc.InitClient()
-
-	h := server.New(server.WithHostPorts(cfg.Hertz.Address), customValidatorOpt())
-	h.Use(recovery.Recovery())
-	router.Register(h)
-	h.Spin()
-}
-```
-
-```go
-// biz/router/register.go
-package router
-
-func Register(h *server.Hertz) {
-	h.GET("/ping", ping)
-	orderRouter.Register(h)
-}
-
-// biz/router/order/order_router.go（中间件定义在同包 middleware.go）
-package order
-
-func Register(h *server.Hertz) {
-	ordGroup := h.Group("/api/v1/order", orderMw()...)
-	ordGroup.GET("/list", orderHandler.ListOrder)
-	ordGroup.POST("/place", orderHandler.PlaceOrder)
-}
-```
-
-### 2. 中间件与协议入口层（`middleware/` & `biz/handler/`）
-
-- **身份传递**：认证中间件校验凭证后，必须将可信身份写入标准 `context.Context` 并调用 **`c.Next(ctx)`** 向下游透传（禁止仅写入 `c.Set`）。
-- **Hertz 双 Context 隔离**：`c *app.RequestContext` 请求结束即回收复用，**严禁将其（及指向底层缓冲区的切片）传入 `biz/service` 或异步 Goroutine**。SSE 等流式接口由 Handler 持有 `c` 驱动写出，Service 仅产出与协议无关的领域事件。
-- **Handler 实现**：使用纯业务动作命名（不加 `Handler` 后缀），仅做 `c.BindAndValidate`、调用同模块 Service、统一输出响应：
+- **身份传递与提取**：认证中间件校验凭证后，将可信身份写入标准 `context.Context` 并调用 `c.Next(ctx)` 向下游传递（不只写入 `c.Set`）；Handler 从 `ctx` 提取身份并显式传给 Service。
+- **双 Context 隔离**：`c *app.RequestContext` 在请求结束后会被框架回收复用，不得将其（或指向其底层缓冲区的切片）传入 `biz/service` 或异步 Goroutine。
+- **Handler 命名与职责**：请求处理方法使用业务动作命名（如 `PlaceOrder`、`GetOptions`），不追加 `Handler` 后缀；仅负责提取身份、解析校验参数、调用 Service、输出响应：
 
 ```go
 // biz/handler/order/order_handler.go
 package order
 
-import (
-	orderSvc "xxx/biz/service/order"
-	// ...
-)
+type Handler struct {
+	svc *orderSvc.Service
+}
 
-func PlaceOrder(ctx context.Context, c *app.RequestContext) {
+func NewHandler(svc *orderSvc.Service) *Handler {
+	return &Handler{svc: svc}
+}
+
+func (h *Handler) PlaceOrder(ctx context.Context, c *app.RequestContext) {
+	userId, ok := middleware.UserIdFromCtx(ctx)
+	if !ok {
+		resp.SendErr(ctx, c, errno.Unauthorized)
+		return
+	}
+
 	var input orderSvc.PlaceOrderInput
 	if err := c.BindAndValidate(&input); err != nil {
-		utils.SendErrResponse(ctx, c, consts.StatusOK, errno.ParamErr.WithMessage(err.Error()))
+		resp.SendErr(ctx, c, errno.ParamErr.WithMessage(err.Error()))
 		return
 	}
-	output, err := orderSvc.NewPlaceOrderService(ctx).Run(&input)
+
+	output, err := h.svc.PlaceOrder(ctx, userId, &input)
 	if err != nil {
-		utils.SendErrResponse(ctx, c, consts.StatusOK, err)
+		resp.SendErr(ctx, c, err)
 		return
 	}
-	utils.SendSuccessResponse(ctx, c, consts.StatusOK, output)
+	resp.SendSuccess(ctx, c, output)
 }
 ```
 
-### 3. 业务逻辑层（`biz/service/`）
+### 3. Service 业务逻辑层（`biz/service/`）
 
-- **一接口一文件、一接口一 Service 结构体**：同文件就近定义 `XxxInput` 与 `XxxOutput`（多接口共用的子结构体放同包 `types.go`）；`NewXxxService(ctx)` 仅接收 `context.Context`，对外唯一入口为 `Run(input)`。
-- **事务边界**：多步写操作通过 `postgres.DB.WithContext(s.ctx).Transaction(...)` 显式开启事务并将 `tx` 传给 `biz/model`；**外部网络/RPC 调用必须置于数据库事务之外**，避免网络耗时拉长数据库锁持有时间。
+- **文件组织**：模块较小时可集中在单文件；动作较多时推荐按动作拆分文件，将 `XxxInput`、`XxxOutput` 与对应方法就近放置。
+- **本地事务边界**：多步写操作通过 `s.db.WithContext(ctx).Transaction(...)` 开启事务并将 `tx` 传给 `biz/model`；外部网络或子进程调用置于数据库事务之外，避免拉长锁持有时间。
 
 ```go
 // biz/service/order/place_order.go
 package order
+
+type Service struct {
+	db *gorm.DB
+}
+
+func NewService(db *gorm.DB) *Service {
+	return &Service{db: db}
+}
 
 type PlaceOrderInput struct {
 	ProductId int64 `json:"product_id" validate:"required,gt=0"`
@@ -187,60 +143,44 @@ type PlaceOrderOutput struct {
 	OrderNo string `json:"order_no"`
 }
 
-type PlaceOrderService struct {
-	ctx context.Context
-}
-
-func NewPlaceOrderService(ctx context.Context) *PlaceOrderService {
-	return &PlaceOrderService{ctx: ctx}
-}
-
-func (s *PlaceOrderService) Run(input *PlaceOrderInput) (*PlaceOrderOutput, error) {
-	userId, ok := middleware.UserIdFromCtx(s.ctx)
-	if !ok {
-		return nil, errno.Unauthorized
+func (s *Service) PlaceOrder(ctx context.Context, userId int64, input *PlaceOrderInput) (*PlaceOrderOutput, error) {
+	ord := &model.Order{
+		OrderNo:   newOrderNo(),
+		UserId:    userId,
+		ProductId: input.ProductId,
+		Quantity:  input.Quantity,
 	}
-
-	prod, err := rpc.ProductSvc.GetProduct(s.ctx, input.ProductId)
-	if err != nil {
+	if err := model.CreateOrder(ctx, s.db, ord); err != nil {
 		return nil, err
 	}
-	if prod == nil {
-		return nil, errno.NotFound.WithMessage("商品不存在")
-	}
-
-	orderNo := newOrderNo()
-	err = postgres.DB.WithContext(s.ctx).Transaction(func(tx *gorm.DB) error {
-		ord := &model.Order{OrderNo: orderNo, UserId: userId, OrderState: "placed"}
-		if err := model.CreateOrder(tx, s.ctx, ord); err != nil {
-			return err
-		}
-		item := &model.OrderItem{OrderNo: orderNo, ProductId: input.ProductId, Quantity: input.Quantity}
-		return model.CreateOrderItem(tx, s.ctx, item)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &PlaceOrderOutput{OrderNo: orderNo}, nil
+	return &PlaceOrderOutput{OrderNo: ord.OrderNo}, nil
 }
 ```
 
 ---
 
-## 四、数据与基建层规范
+## 四、数据与配置层规范
 
-### 1. 数据模型层（`biz/model/`）
+### 1. 数据库建表约束
 
-- 所有表实体统一内嵌 `Base`（对齐 `id`、`create_at`、`update_at` 强制字段）并实现 `TableName()`；直接暴露无状态包级函数，不封装 `Repo` / `Dao` 结构体，不承载业务逻辑。
-- **函数前两参固定为 `(db *gorm.DB, ctx context.Context, ...)`** 并调用 `db.WithContext(ctx)`，严禁在 `model` 内直接引用全局 `postgres.DB`。
-- `Where` 必须使用显式列名参数化占位符（禁止传入结构体依赖非零值隐式过滤，防止 `0` / `""` 被静默忽略）；底层 `error` 原样返回，由 Service 层判断 `gorm.ErrRecordNotFound` 并转换业务错误。
+- 【强制】MySQL/InnoDB 和 PostgreSQL 表均必须包含 `id`、`create_at`、`update_at` 三个字段；是否使用外键或通过 `id` 关联，不影响此要求。
+- 【强制】`id` 为主键；MySQL/InnoDB 使用 `BIGINT UNSIGNED`，PostgreSQL 使用 `BIGINT`。
+- 【强制】单表场景使用自增主键，步长为 1；MySQL 使用 `AUTO_INCREMENT`，PostgreSQL 使用 `GENERATED BY DEFAULT AS IDENTITY`。
+
+### 2. Model 数据读写层（`biz/model/`）
+
+- `biz/model` 只负责表结构映射与纯数据读写，不承载业务逻辑，不封装额外的 `Repo` / `Dao` 结构体。
+- 表实体统一内嵌 `Base` 并实现 `TableName()`。
+- 读写函数前两个参数固定为 `(ctx context.Context, db *gorm.DB, ...)` 并调用 `db.WithContext(ctx)`，统一兼容普通连接与事务 `tx`。
+- `Where` 条件必须使用显式列名与参数占位符，不传入结构体依赖非零值隐式过滤。
+- 底层 `error` 原样返回，由 Service 层判断 `gorm.ErrRecordNotFound` 并转换为业务错误。
 
 ```go
 // biz/model/base.go & order.go
 package model
 
 type Base struct {
-	// PostgreSQL 用 int64；MySQL BIGINT UNSIGNED 改为 uint64
+	// MySQL BIGINT UNSIGNED 对应改为 uint64
 	Id       int64     `gorm:"column:id;primaryKey;autoIncrement"`
 	CreateAt time.Time `gorm:"column:create_at;autoCreateTime"`
 	UpdateAt time.Time `gorm:"column:update_at;autoUpdateTime"`
@@ -248,51 +188,37 @@ type Base struct {
 
 type Order struct {
 	Base
-	OrderNo    string `gorm:"column:order_no;uniqueIndex;size:64;not null"`
-	UserId     int64  `gorm:"column:user_id;index;not null"`
-	OrderState string `gorm:"column:order_state;size:32;not null"`
+	OrderNo   string `gorm:"column:order_no;uniqueIndex;size:64;not null"`
+	UserId    int64  `gorm:"column:user_id;index;not null"`
+	ProductId int64  `gorm:"column:product_id;not null"`
+	Quantity  int32  `gorm:"column:quantity;not null"`
 }
 
 func (Order) TableName() string { return "orders" }
 
-func GetOrderByNo(db *gorm.DB, ctx context.Context, userId int64, orderNo string) (*Order, error) {
+func CreateOrder(ctx context.Context, db *gorm.DB, ord *Order) error {
+	return db.WithContext(ctx).Create(ord).Error
+}
+
+func GetOrderByNo(ctx context.Context, db *gorm.DB, userId int64, orderNo string) (*Order, error) {
 	var ord Order
-	if err := db.WithContext(ctx).Where("user_id = ? AND order_no = ?", userId, orderNo).First(&ord).Error; err != nil {
+	err := db.WithContext(ctx).Where("user_id = ? AND order_no = ?", userId, orderNo).First(&ord).Error
+	if err != nil {
 		return nil, err
 	}
 	return &ord, nil
 }
-
-func CreateOrder(db *gorm.DB, ctx context.Context, ord *Order) error {
-	return db.WithContext(ctx).Create(ord).Error
-}
 ```
 
-### 2. 配置、连接池与外部客户端（`conf/` & `biz/dal/` & `infra/`）
+### 3. 配置管理（`conf/`）
 
-- **`conf`**：按环境变量 `GO_ENV`（`dev` / `test` / `online`，默认 `dev`）加载 `conf/<env>/conf.yaml`，暴露 `conf.GetConf()`；密钥等敏感配置由环境变量覆盖注入，禁止硬编码入库。
-- **`biz/dal`**：仅管连接池初始化与 `Ping()` 连通性探活，不承载任何查询逻辑。
-- **`infra`**：外部客户端包级变量统一声明为 **`interface` 类型**，在 `InitClient()` 中完成初始化，便于单测直接替换 Mock：
-
-```go
-// infra/rpc/client.go
-package rpc
-
-type ProductClient interface {
-	GetProduct(ctx context.Context, productId int64) (*Product, error)
-}
-
-var ProductSvc ProductClient
-
-func InitClient() {
-	ProductSvc = newHttpProductClient()
-}
-```
+- 按环境变量 `GO_ENV`（`dev` / `test` / `online`，默认 `dev`）加载 `conf/<env>/conf.yaml` 并返回不可变配置结构；密钥等敏感信息通过环境变量注入，不写入代码库。
 
 ---
 
 ## 五、日志、并发与工程交付
 
-- **全链路上下文日志**：凡拥有 `ctx` 的函数（Middleware、Handler、Service、Model、Infra），日志统一调用 **`hlog.CtxInfof(ctx, ...)` / `hlog.CtxWarnf(ctx, ...)` / `hlog.CtxErrorf(ctx, ...)`**；禁止在业务代码中使用 `fmt.Print*`、标准库 `log` 或无 `Ctx` 前缀的日志方法。
-- **异步协程与常驻任务安全**：所有自建异步 Goroutine 或后台常驻任务必须在入口顶层挂载 `defer recover()` 并通过 `hlog.CtxErrorf` 记录堆栈；常驻任务受根 `context.Context` 取消信号控制，并将清理函数注册至 `h.OnShutdown` 配合 `h.Spin()` 优雅停机。
-- **构建交付与单元测试**：构建遵循 CloudWeGo `output/` 交付约定（`build.sh` 打包二进制、`conf/` 与 `script/bootstrap.sh` 至 `output/`，通过 `sh output/bootstrap.sh` 拉起）；Handler 层路由与协议测试优先使用 Hertz `ut.PerformRequest` 在内存引擎中执行，Service 层直接调用 `NewXxxService(ctx).Run(input)` 并替换 `infra` 接口变量隔离外部依赖。
+- **上下文日志**：拥有 `ctx` 的函数统一使用 `hlog.CtxInfof`、`hlog.CtxWarnf`、`hlog.CtxErrorf` 记录日志；业务代码不使用 `fmt.Print*`、标准库 `log` 或无 `Ctx` 前缀的日志方法。
+- **协程异常捕获**：自建异步 Goroutine 或常驻任务必须在入口顶层通过 `defer` 函数捕获 panic 并用 `hlog.CtxErrorf` 记录堆栈；`recover()` 必须在被 `defer` 的函数内直接调用，不得直接写无效的 `defer recover()`。
+- **常驻任务停机**：后台常驻任务受根 `context.Context` 取消信号控制，清理逻辑注册至 `h.OnShutdown` 配合 `h.Spin()` 优雅退出。
+- **构建与测试**：构建产物遵循 CloudWeGo `output/` 交付约定；路由与协议层测试推荐使用 Hertz `ut.PerformRequest`，Service 层测试通过构造函数注入测试数据库或接口替身。
