@@ -8,9 +8,9 @@
 
 - **技术栈**：使用标准库 `net/http` 与 `chi`（`go-chi/chi/v5`）构建 HTTP 服务，`go-playground/form/v4` 绑定 Query 参数，`go-playground/validator/v10` 校验入参，标准库 `log/slog` 记录结构化日志，GORM 访问数据库，采用纯手写代码组织。
 - **单向分层依赖**：请求链路按 `biz/router -> biz/handler -> biz/service -> biz/model` 单向调用，下层不反向依赖上层。
-- **包依赖隔离**：`middleware` 不依赖 `biz/handler`；`biz/service` 不依赖 `middleware`；`logger`、`biz/errno`、`biz/req` 与 `biz/resp` 不依赖 `handler`、`service`、`model`。
-- **显式依赖注入**：`main.go` 在启动期统一初始化 `conf`、`biz/dal`、`infra` 并通过构造函数注入 `Service` 与 `Handler`，不使用包级可变全局变量保存业务与基础设施依赖（标准库默认 `slog` 仅允许在 `main.go` 启动期通过 `slog.SetDefault` 一次性设置）。
-- **外部依赖倒置**：`biz/service` 通过自身定义的接口抽象外部依赖，不直接导入 `infra` 或 `biz/dal`。
+- **包依赖隔离**：`middleware` 不依赖 `biz/handler`；`biz/service` 不依赖 `middleware` 或 `biz/dal`；`infra` 不依赖 `biz/*`；`logger`、`biz/errno`、`biz/req` 与 `biz/resp` 不依赖 `handler`、`service`、`model`。
+- **显式依赖注入**：`main.go` 在启动期统一加载配置、初始化数据库连接池及需要预先构造的基础设施实例，通过构造函数显式注入依赖，允许直接注入具体类型。无状态函数可直接调用，所需配置通过参数显式传递。禁止使用包级可变全局变量保存业务与基础设施依赖（标准库默认 `slog` 仅允许在 `main.go` 启动期通过 `slog.SetDefault` 一次性设置）。
+- **外部依赖管理**：`biz/service` 可直接依赖 `infra`。仅在存在实际的实现替换需求或外部副作用难以低成本隔离时，由调用方定义最小接口，避免为单一实现机械引入接口及包装结构体。
 - **启动期快速失败**：配置校验、数据库连接池初始化及 `Ping()` 探活均在启动阶段同步完成，失败直接终止启动，不做运行期懒加载。
 
 ### 2. 标准目录结构
@@ -228,4 +228,4 @@ func ListOrdersByUserId(ctx context.Context, db *gorm.DB, userId string, limit i
 - **结构化上下文日志**：`main.go` 启动期通过 `logger` 按 `GO_ENV` 初始化默认 `log/slog`（开发环境 `TextHandler`，生产环境 `JSONHandler`），并包装 `ContextHandler` 自动提取 `context.Context` 中的日志属性（如 `request_id`、`user_id`、`session_id`）。拥有 `ctx` 的函数统一调用 `slog.InfoContext`、`slog.WarnContext`、`slog.ErrorContext` 输出结构化键值对，不通过构造函数注入 `*slog.Logger`；业务代码不使用 `fmt.Print*`、标准库 `log` 或无 `Context` 后缀的日志方法。
 - **异常与协程保护**：HTTP 路由挂载全局 Recovery 中间件捕获 panic 并记录堆栈（响应未写出时返回脱敏 JSON 错误，已写出响应头则不再写 JSON 响应并直接结束请求）；自建异步 Goroutine 或常驻任务须在入口顶层通过 `defer` 函数直接调用 `recover()`（禁止无效的 `defer recover()`），并用 `slog.ErrorContext` 记录错误与 `debug.Stack()`。
 - **优雅停机**：`main.go` 监听 `SIGINT` / `SIGTERM` 停机信号；收到信号后先通过带超时的 `httpServer.Shutdown` 停止接收新请求并排空在途请求，同时取消后台常驻任务的根 `context.Context` 并等待任务安全退出，最后关闭数据库连接等底层资源。
-- **构建与测试**：使用标准 `go build` 构建交付；路由与协议层测试使用标准库 `net/http/httptest`，Service 层测试通过构造函数注入测试数据库或接口替身。
+- **构建与测试**：使用标准 `go build` 构建交付；路由与协议层测试使用标准库 `net/http/httptest`；业务逻辑测试根据实际需要使用临时数据库、接口替身、HTTP 测试服务或外部命令替身隔离依赖。
