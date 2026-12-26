@@ -6,28 +6,27 @@
 
 ### 1. 核心架构原则
 
-- **技术栈**：使用 CloudWeGo Hertz 构建 HTTP 服务，GORM 访问数据库，采用纯手写代码组织。
+- **技术栈**：使用标准库 `net/http` 与 `chi`（`go-chi/chi/v5`）构建 HTTP 服务，`go-playground/form/v4` 绑定 Query 参数，`go-playground/validator/v10` 校验入参，标准库 `log/slog` 记录结构化日志，GORM 访问数据库，采用纯手写代码组织。
 - **单向分层依赖**：请求链路按 `biz/router -> biz/handler -> biz/service -> biz/model` 单向调用，下层不反向依赖上层。
-- **包依赖隔离**：`middleware` 不依赖 `biz/handler`；`biz/service` 不依赖 `middleware`；`biz/errno` 与 `biz/resp` 不依赖 `handler`、`service`、`model`。
-- **显式依赖注入**：`main.go` 在启动期统一初始化 `conf`、`biz/dal`、`infra` 并通过构造函数注入 `Service` 与 `Handler`，不使用包级可变全局变量保存依赖。
+- **包依赖隔离**：`middleware` 不依赖 `biz/handler`；`biz/service` 不依赖 `middleware`；`logger`、`biz/errno`、`biz/req` 与 `biz/resp` 不依赖 `handler`、`service`、`model`。
+- **显式依赖注入**：`main.go` 在启动期统一初始化 `conf`、`biz/dal`、`infra` 并通过构造函数注入 `Service` 与 `Handler`，不使用包级可变全局变量保存业务与基础设施依赖（标准库默认 `slog` 仅允许在 `main.go` 启动期通过 `slog.SetDefault` 一次性设置）。
 - **外部依赖倒置**：`biz/service` 通过自身定义的接口抽象外部依赖，不直接导入 `infra` 或 `biz/dal`。
 - **启动期快速失败**：配置校验、数据库连接池初始化及 `Ping()` 探活均在启动阶段同步完成，失败直接终止启动，不做运行期懒加载。
 
 ### 2. 标准目录结构
 
 ```text
-├── main.go                         # 启动入口：加载配置、组装依赖、注册路由并调用 h.Spin()
-├── build.sh                        # 构建脚本：打包二进制、conf 与 bootstrap.sh 至 output/
-├── script/bootstrap.sh             # 启动脚本（sh output/bootstrap.sh）
+├── main.go                         # 启动入口：加载配置、初始化日志、组装依赖、注册路由并启停 HTTP 服务
 ├── conf/                           # 配置加载与校验（按 GO_ENV 加载 conf/<env>/conf.yaml）
-├── middleware/                     # HTTP 中间件（凭证校验、向 context.Context 注入与读取身份）
+├── logger/                         # slog 初始化与 ContextHandler（自动提取 context.Context 中的日志属性）
+├── middleware/                     # HTTP 中间件（凭证校验、向 context.Context 注入与读取身份及请求标识）
 ├── infra/                          # 外部基础设施实现（下游 HTTP/RPC 客户端、子进程封装，按需创建）
 └── biz/
     ├── dal/                        # 数据库连接池初始化与探活
     ├── model/                      # 表实体与纯数据读写函数
     │   ├── base.go                 # 公共主键与时间字段 Base（id, create_at, update_at）
     │   └── order.go
-    ├── router/                     # 路由注册与中间件挂载
+    ├── router/                     # chi 路由注册与中间件挂载
     │   ├── register.go
     │   └── order/order_router.go
     ├── handler/                    # HTTP 协议入口层
@@ -35,6 +34,7 @@
     ├── service/                    # 业务逻辑与事务编排层
     │   └── order/place_order.go
     ├── errno/errno.go              # 统一业务错误码类型 ErrNo
+    ├── req/req.go                  # 统一请求参数解析（form/json）与 validator 校验函数 BindAndValidate
     └── resp/resp.go                # 统一 JSON 响应输出函数 SendSuccess / SendErr
 ```
 
@@ -56,7 +56,7 @@
 - HTTP 接口仅使用 `GET`（查询）和 `POST`（新增、修改、删除及动作触发），不使用 `PUT`、`PATCH`、`DELETE` 等方法。
 - URL 统一为 `/api/v1/<模块>/<动作>` 静态路径（如 `/api/v1/order/list`、`/api/v1/order/place`），不使用 `:id` 路径参数，目标标识通过 Query 或 JSON Body 传递。
 - 出入参结构体统一以 `Input` 和 `Output` 结尾，不混用 `Req`、`Request`、`Resp`、`Param`、`Result`。
-- `GET` 参数声明 `query:"..."`，`POST` 参数声明 `json:"..."`，字段名统一使用 `snake_case`，校验规则通过 `validate:"..."` 声明。
+- `GET` 参数声明 `query:"..."`，`POST` 参数声明 `json:"..."`，字段名统一使用 `snake_case`，校验规则通过 `validate:"..."` 声明；由 `biz/req.BindAndValidate` 统一通过 `form.Decoder`（配置 `query` 标签）或 `json.Decoder` 解析并调用 `validator` 校验。
 - 数据库自增主键 `id` 仅作为单表性能优化字段使用，严禁对外暴露或用于跨表关联；业务实体与接口交互统一使用业务唯一标识 `xxx_id`（如 `user_id`、`order_id`、`session_id`）。
 - 整数字段按业务取值范围固定传输类型：取值处于 IEEE 754 安全整数区间 $[-(2^{53}-1), 2^{53}-1]$ 内的数值（如数量、分页、以分为单位的金额等）按 JSON 数值传输；雪花 ID 等可能超出该区间的 64 位整数统一序列化为 JSON 字符串（`json:",string"` 或 `string` 类型）。
 - 常规响应字段不加 `omitempty`，防止 `0`、`false`、`""` 等有效零值被省略（仅明确可省略的可选字段例外）；空列表初始化为非 `nil` 空切片，确保序列化为 `[]`。
@@ -66,7 +66,7 @@
 - **常规 JSON 接口**：进入 Handler 的请求（含业务成功与业务错误）统一通过 `biz/resp` 返回 HTTP `200` + `{ "code": 0, "message": "ok", "data": ... }`（`code == 0` 为成功，`code != 0` 为 `biz/errno` 错误码）。
 - **`data` 字段契约**：`code == 0` 时 `data` 必须为非 `nil` 值（无返回字段的接口返回空结构体 `{}`，不传 `nil`）；`code != 0` 时不返回业务 `data`。
 - **网关与路由层状态码**：路由不存在、网关拒绝等未进入 Handler 的请求，保留对应的非 `200` HTTP 状态码。
-- **流式接口（如 SSE）**：建流前校验失败仍通过 `biz/resp` 返回 HTTP `200` + JSON 错误；写入流式响应头后由 Handler 按流事件写出（Service 仅产出协议无关事件），中途业务或执行异常通过流内错误事件下发并结束流。客户端断连时及时释放本次请求持有的资源；独立异步任务的生命周期不与 HTTP 请求绑定。
+- **流式接口（如 SSE）**：建流前校验失败仍通过 `biz/resp` 返回 HTTP `200` + JSON 错误；写入流式响应头后由 Handler 按流事件写出并通过 `http.NewResponseController(w).Flush()` 刷新（包装 `http.ResponseWriter` 的中间件须实现 `Unwrap() http.ResponseWriter`），Service 仅产出协议无关事件，中途异常通过流内错误事件下发并结束流。Handler 监听 `r.Context().Done()` 在客户端断连时及时释放本次请求资源；独立异步任务的生命周期不与 HTTP 请求绑定。
 - **错误脱敏**：`resp.SendErr` 遇到非 `errno.ErrNo` 的未知底层错误时，统一记录错误日志并返回脱敏后的内部错误码。
 
 ---
@@ -75,14 +75,14 @@
 
 ### 1. 启动与路由层（`main.go` & `biz/router/`）
 
-- `main.go` 完成依赖组装、参数校验器与全局中间件注册后，调用 `router.Register` 并通过 `h.Spin()` 启动服务，不直接编写业务路由。
-- `biz/router/register.go` 注册探活接口（如 `/ping`）并分发各模块路由；`biz/router/<模块>/` 创建模块路由分组、挂载模块或接口级中间件并绑定 Handler。
+- `main.go` 初始化配置、默认 `slog.Logger` 与基础设施依赖，创建 `chi.NewRouter()` 挂载全局中间件并调用 `router.Register` 装配路由后，通过配置了显式超时（如 `ReadHeaderTimeout`；含 SSE 长连接时不设全局短 `WriteTimeout`）的 `*http.Server` 启动监听，不直接编写业务路由。
+- `biz/router/register.go` 注册探活接口（如 `GET /ping`）并分发各模块路由；`biz/router/<模块>/` 通过 `r.Route` 创建模块路由分组、使用 `r.Use` 或 `r.With` 挂载模块/接口级中间件并绑定 Handler。
 
 ### 2. 中间件与 Handler 层（`middleware/` & `biz/handler/`）
 
-- **身份传递与提取**：认证中间件校验凭证后，将可信身份写入标准 `context.Context` 并调用 `c.Next(ctx)` 向下游传递（不只写入 `c.Set`）；Handler 从 `ctx` 提取身份并显式传给 Service。
-- **双 Context 隔离**：`c *app.RequestContext` 在请求结束后会被框架回收复用，不得将其（或指向其底层缓冲区的切片）传入 `biz/service` 或异步 Goroutine。
-- **Handler 命名与职责**：请求处理方法使用业务动作命名（如 `PlaceOrder`、`GetOptions`），不追加 `Handler` 后缀；仅负责提取身份、解析校验参数、调用 Service、输出响应：
+- **身份与上下文传递**：中间件采用标准签名 `func(http.Handler) http.Handler`；追踪与认证中间件校验凭证后，将可信身份及请求标识写入标准 `context.Context` 并通过 `next.ServeHTTP(w, r.WithContext(ctx))` 向下游传递，Handler 从 `r.Context()` 提取身份并显式传给 Service。
+- **协议与生命周期隔离**：`http.ResponseWriter` 与 `*http.Request` 仅限在 HTTP 协议层使用，不得传入 `biz/service`；`r.Context()` 在本次请求返回时即被取消，独立异步任务不得直接将其作为执行 Context，需基于常驻任务根 Context 派生并按需迁移日志属性。
+- **Handler 命名与职责**：请求处理方法统一使用标准 `func(w http.ResponseWriter, r *http.Request)` 签名，以业务动作命名（如 `PlaceOrder`、`GetOptions`），不追加 `Handler` 后缀；仅负责提取身份、解析校验参数、调用 Service、输出响应：
 
 ```go
 // biz/handler/order/order_handler.go
@@ -96,25 +96,26 @@ func NewHandler(svc *orderSvc.Service) *Handler {
 	return &Handler{svc: svc}
 }
 
-func (h *Handler) PlaceOrder(ctx context.Context, c *app.RequestContext) {
+func (h *Handler) PlaceOrder(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	userId, ok := middleware.UserIdFromCtx(ctx)
 	if !ok {
-		resp.SendErr(ctx, c, errno.Unauthorized)
+		resp.SendErr(ctx, w, errno.Unauthorized)
 		return
 	}
 
 	var input orderSvc.PlaceOrderInput
-	if err := c.BindAndValidate(&input); err != nil {
-		resp.SendErr(ctx, c, errno.ParamErr)
+	if err := req.BindAndValidate(r, &input); err != nil {
+		resp.SendErr(ctx, w, errno.ParamErr)
 		return
 	}
 
 	output, err := h.svc.PlaceOrder(ctx, userId, &input)
 	if err != nil {
-		resp.SendErr(ctx, c, err)
+		resp.SendErr(ctx, w, err)
 		return
 	}
-	resp.SendSuccess(ctx, c, output)
+	resp.SendSuccess(ctx, w, output)
 }
 ```
 
@@ -224,7 +225,7 @@ func ListOrdersByUserId(ctx context.Context, db *gorm.DB, userId string, limit i
 
 ## 五、日志、并发与工程交付
 
-- **上下文日志**：拥有 `ctx` 的函数统一使用 `hlog.CtxInfof`、`hlog.CtxWarnf`、`hlog.CtxErrorf` 记录日志；业务代码不使用 `fmt.Print*`、标准库 `log` 或无 `Ctx` 前缀的日志方法。
-- **协程异常捕获**：自建异步 Goroutine 或常驻任务必须在入口顶层通过 `defer` 函数捕获 panic 并用 `hlog.CtxErrorf` 记录堆栈；`recover()` 必须在被 `defer` 的函数内直接调用，不得直接写无效的 `defer recover()`。
-- **常驻任务停机**：后台常驻任务受根 `context.Context` 取消信号控制，清理逻辑注册至 `h.OnShutdown` 配合 `h.Spin()` 优雅退出。
-- **构建与测试**：构建产物遵循 CloudWeGo `output/` 交付约定；路由与协议层测试推荐使用 Hertz `ut.PerformRequest`，Service 层测试通过构造函数注入测试数据库或接口替身。
+- **结构化上下文日志**：`main.go` 启动期通过 `logger` 按 `GO_ENV` 初始化默认 `log/slog`（开发环境 `TextHandler`，生产环境 `JSONHandler`），并包装 `ContextHandler` 自动提取 `context.Context` 中的日志属性（如 `request_id`、`user_id`、`session_id`）。拥有 `ctx` 的函数统一调用 `slog.InfoContext`、`slog.WarnContext`、`slog.ErrorContext` 输出结构化键值对，不通过构造函数注入 `*slog.Logger`；业务代码不使用 `fmt.Print*`、标准库 `log` 或无 `Context` 后缀的日志方法。
+- **异常与协程保护**：HTTP 路由挂载全局 Recovery 中间件捕获 panic 并记录堆栈（响应未写出时返回脱敏 JSON 错误，已写出响应头则不再写 JSON 响应并直接结束请求）；自建异步 Goroutine 或常驻任务须在入口顶层通过 `defer` 函数直接调用 `recover()`（禁止无效的 `defer recover()`），并用 `slog.ErrorContext` 记录错误与 `debug.Stack()`。
+- **优雅停机**：`main.go` 监听 `SIGINT` / `SIGTERM` 停机信号；收到信号后先通过带超时的 `httpServer.Shutdown` 停止接收新请求并排空在途请求，同时取消后台常驻任务的根 `context.Context` 并等待任务安全退出，最后关闭数据库连接等底层资源。
+- **构建与测试**：使用标准 `go build` 构建交付；路由与协议层测试使用标准库 `net/http/httptest`，Service 层测试通过构造函数注入测试数据库或接口替身。
